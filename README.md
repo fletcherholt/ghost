@@ -1,12 +1,27 @@
+<div align="center">
+
+<img src="assets/ghost.png" width="104" alt="ghost">
+
 # Ghost
 
-Invisible, non interfering computer use for Claude Code on macOS.
+**it uses your Mac without taking it over.**
 
-Ghost lets Claude Code drive your real native Mac apps and the web without taking over your screen. Apps run hidden, input goes straight into the interface through the macOS Accessibility API, and your cursor never moves. You can keep typing into your own app at the same time and nothing collides. It is a drop in replacement for the built in computer use, which hides your apps, locks the machine and runs on your real display.
+Invisible, non interfering computer use for Claude Code on macOS. Claude drives your real native apps and the web while you keep working. Apps run hidden, input goes straight into the interface through the Accessibility API, and your cursor never moves. It is a drop in replacement for the built in computer use, which hides your apps, locks the machine and runs on your real screen.
+
+[![version](https://img.shields.io/github/v/release/fletcherholt/ghost?style=flat-square&color=cba6f7&label=version)](https://github.com/fletcherholt/ghost/releases)
+[![licence](https://img.shields.io/github/license/fletcherholt/ghost?style=flat-square&color=a6e3a1)](LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-only-89b4fa?style=flat-square)](#requirements)
+[![Claude Code](https://img.shields.io/badge/Claude_Code-MCP-fab387?style=flat-square)](#install)
+
+<br>
+
+<img src="assets/hero.svg" alt="ghost-ax opening, typing into and closing an app while your screen never changes" width="840">
+
+</div>
 
 ## Why
 
-The built in computer use on macOS grabs a machine wide lock, hides every other app, runs on your actual screen and asks permission for each app every session. While it works you cannot use your computer.
+The built in computer use on macOS grabs a machine wide lock, hides every other app, runs on your actual screen and asks permission for each app every session. While it works, you cannot use your computer.
 
 Ghost takes the opposite approach. It reads and controls apps through the Accessibility tree, so:
 
@@ -42,14 +57,14 @@ Inside Claude Code you do not call anything by hand. Ask for what you want and C
 Under the hood that is the `ghost-ax` engine, which you can also use directly:
 
 ```sh
-ghost-ax open "Notes" ~/file.txt     # launch an app invisibly, optionally opening a file
-ghost-ax type "Notes" "some text"     # insert text at the caret, no keystrokes, no focus change
-ghost-ax press "Notes" "Done"         # focus free click of a button by its label
-ghost-ax menu "Notes" "File" "New"    # invoke a menu item without opening the menu
+ghost-ax open "Notes" ~/file.txt      # launch an app invisibly, optionally opening a file
+ghost-ax type "Notes" "some text"      # insert text at the caret, no keystrokes, no focus change
+ghost-ax press "Notes" "Done"          # focus free click of a button by its label
+ghost-ax menu "Notes" "File" "New"     # invoke a menu item without opening the menu
 ghost-ax wait "Notes" "AXButton" "Save" 10   # block until an element appears
-ghost-ax read "Notes"                 # read the focused field
-ghost-ax dump "Notes"                 # list every element, to discover labels
-ghost-ax stage "Notes"                # move the windows onto the invisible display
+ghost-ax read "Notes"                  # read the focused field
+ghost-ax dump "Notes"                  # list every element, to discover labels
+ghost-ax stage "Notes"                 # move the windows onto the invisible display
 ghost-ax quit "Notes"
 ```
 
