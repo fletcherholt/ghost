@@ -1,0 +1,401 @@
+#!/bin/bash
+# ghost-ax: interference-free macOS UI control via the Accessibility API through
+# already-trusted System Events. Acts on a TARGET app WITHOUT using the mouse/keyboard
+# and WITHOUT changing global focus, so Ghost can work at the same time the user types
+# into another app. No new TCC grant needed (System Events is already trusted).
+#
+# INPUT (no keystrokes, no focus change):
+#   type   "<App>" "<text>"                 insert text at caret of the app's focused field
+#   return "<App>"                          insert a newline at the caret
+#   tab    "<App>"                          insert a tab at the caret
+#   clear  "<App>"                          empty the focused field
+#   set    "<App>" "<role>" "<title>" "<v>" set AXValue of a control (checkbox 1/0, slider#, field, popup)
+#   press  "<App>" "<titleSubstring>"       AXPress a button/link (focus-free click)
+#   action "<App>" "<titleSubstring>" "<AXAction>"  perform any AX action
+#                                           (AXPress, AXIncrement, AXDecrement, AXShowMenu,
+#                                            AXScrollToVisible, AXConfirm, AXCancel, AXRaise)
+#   reveal "<App>" "<titleSubstring>"       scroll an element into view (AXScrollToVisible)
+#   focus  "<App>" "<role>" "<title>"       set AXFocused on a field without raising the app
+#   menu   "<App>" "<top>" "<item>" ["<sub>"]  invoke a menu-bar item via AX
+#
+# READ (always safe / focus-free):
+#   read   "<App>"                          value of the app's focused element
+#   get    "<App>" "<role>" "<title>"       value of a specific element
+#   exists "<App>" "<role>" "<title>"       prints 1/0
+#   wait   "<App>" "<role>" "<title>" [sec] block until element appears (default 10s)
+#
+# Discover roles/titles with `peekaboo see --app "<App>"` (also focus-free).
+# Park the window off-view first: `peekaboo space move-window --app "<App>" --to <N>`.
+# role match is a substring of the element role (e.g. textField, textArea, checkBox,
+# button, slider, popUpButton); title match is a substring of title/description/value ("" = any).
+
+set -euo pipefail
+cmd="${1:-}"; shift || true
+# pad positional args so $1..$4 always exist (clean errors instead of unbound-variable crashes)
+while [ $# -lt 4 ]; do set -- "$@" ""; done
+
+# Run an AppleScript (from stdin) with clean error reporting + exit codes.
+osa() {
+  local out
+  if out=$(/usr/bin/osascript - "$@" 2>&1); then
+    printf '%s\n' "$out"
+  else
+    printf 'ERR: %s\n' "$(printf '%s' "$out" | sed -E 's/^[0-9]+:[0-9]+: (execution|script) error: //' | tail -1)" >&2
+    return 1
+  fi
+}
+
+# Force a process hidden (invisible on every Space) without raising it.
+_hide() { /usr/bin/osascript -e "tell application \"System Events\" to set visible of process \"$1\" to false" >/dev/null 2>&1 || true; }
+
+# Shared AppleScript handler: find first element in front window matching role+title substrings.
+FINDER='
+on _label(e)
+  set t to ""
+  tell application "System Events"
+    try
+      set t to ((role of e) as text)
+    end try
+    try
+      set t to t & " | " & ((title of e) as text)
+    end try
+    try
+      set t to t & " | " & ((description of e) as text)
+    end try
+  end tell
+  return t
+end _label
+-- fast match: role (1 read), then title/description with short-circuit. No AXValue reads
+-- (reading AXValue of every element copies whole text areas and is very slow).
+on _match(e, wantRole, wantTitle)
+  tell application "System Events"
+    set r to ""
+    try
+      set r to (role of e) as text
+    end try
+    if (wantRole is not "") and (not (r contains wantRole)) then return false
+    if wantTitle is "" then return true
+    try
+      if ((title of e) as text) contains wantTitle then return true
+    end try
+    try
+      if ((description of e) as text) contains wantTitle then return true
+    end try
+  end tell
+  return false
+end _match
+on _walk(elemList, wantRole, wantTitle, depth)
+  if depth > 14 then return missing value
+  repeat with k in elemList
+    set e to contents of k
+    try
+      if my _match(e, wantRole, wantTitle) then return e
+    end try
+    set kids to {}
+    tell application "System Events"
+      try
+        set kids to UI elements of e
+      end try
+    end tell
+    if (count of kids) > 0 then
+      set sub to my _walk(kids, wantRole, wantTitle, depth + 1)
+      if sub is not missing value then return sub
+    end if
+  end repeat
+  return missing value
+end _walk
+on _find(pname, wantRole, wantTitle)
+  set topKids to {}
+  tell application "System Events" to tell process pname
+    try
+      set topKids to UI elements of window 1
+    end try
+  end tell
+  return my _walk(topKids, wantRole, wantTitle, 0)
+end _find
+on _textTarget(pname)
+  set fEl to missing value
+  tell application "System Events" to tell process pname
+    try
+      set fEl to value of attribute "AXFocusedUIElement"
+    end try
+  end tell
+  if fEl is not missing value then
+    tell application "System Events"
+      try
+        set rr to (role of fEl) as text
+        if (rr contains "Text") or (rr contains "ComboBox") then return fEl
+      end try
+    end tell
+  end if
+  set e to my _find(pname, "AXTextArea", "")
+  if e is missing value then set e to my _find(pname, "AXTextField", "")
+  if e is missing value then set e to my _find(pname, "AXComboBox", "")
+  if e is not missing value then
+    tell application "System Events"
+      try
+        set value of attribute "AXFocused" of e to true
+      end try
+    end tell
+  end if
+  return e
+end _textTarget'
+
+case "$cmd" in
+  type)
+    osa "$1" "$2" <<EOF
+$FINDER
+on run argv
+  set pname to item 1 of argv
+  set theText to item 2 of argv
+  set fEl to my _textTarget(pname)
+  if fEl is missing value then error "no text field found in " & pname
+  tell application "System Events"
+    try
+      set value of attribute "AXSelectedText" of fEl to theText
+      return "ok:selectedtext"
+    on error
+      set cur to (value of attribute "AXValue" of fEl)
+      if cur is missing value then set cur to ""
+      set value of attribute "AXValue" of fEl to (cur & theText)
+      return "ok:append"
+    end try
+  end tell
+end run
+EOF
+    ;;
+  return) exec "$0" type "$1" "
+" ;;
+  tab)    exec "$0" type "$1" "	" ;;
+  clear)
+    osa "$1" <<EOF
+$FINDER
+on run argv
+  set fEl to my _textTarget(item 1 of argv)
+  if fEl is missing value then error "no text field found"
+  tell application "System Events" to set value of attribute "AXValue" of fEl to ""
+  return "ok:cleared"
+end run
+EOF
+    ;;
+  read)
+    osa "$1" <<EOF
+$FINDER
+on run argv
+  set fEl to my _textTarget(item 1 of argv)
+  if fEl is missing value then return ""
+  tell application "System Events"
+    try
+      return ((value of attribute "AXValue" of fEl) as text)
+    end try
+    try
+      return ((value of fEl) as text)
+    end try
+  end tell
+  return ""
+end run
+EOF
+    ;;
+  focus)
+    osa "$1" "$2" "$3" <<EOF
+$FINDER
+on run argv
+  set e to my _find(item 1 of argv, item 2 of argv, item 3 of argv)
+  if e is missing value then error "element not found"
+  tell application "System Events" to set value of attribute "AXFocused" of e to true
+  return "ok:focused"
+end run
+EOF
+    ;;
+  press)  exec "$0" action "$1" "$2" "AXPress" ;;
+  reveal) exec "$0" action "$1" "$2" "AXScrollToVisible" ;;
+  action)
+    osa "$1" "$2" "$3" <<EOF
+$FINDER
+on run argv
+  set e to my _find(item 1 of argv, "", item 2 of argv)
+  if e is missing value then error "no element ~" & (item 2 of argv)
+  set theAction to item 3 of argv
+  tell application "System Events" to perform action theAction of e
+  return "ok:" & theAction
+end run
+EOF
+    ;;
+  set)
+    osa "$1" "$2" "$3" "$4" <<EOF
+$FINDER
+on run argv
+  set e to my _find(item 1 of argv, item 2 of argv, item 3 of argv)
+  if e is missing value then error "element not found"
+  set v to item 4 of argv
+  tell application "System Events"
+    try
+      set value of attribute "AXValue" of e to (v as number)
+    on error
+      set value of attribute "AXValue" of e to v
+    end try
+  end tell
+  return "ok:set"
+end run
+EOF
+    ;;
+  get)
+    osa "$1" "$2" "$3" <<EOF
+$FINDER
+on run argv
+  set e to my _find(item 1 of argv, item 2 of argv, item 3 of argv)
+  if e is missing value then error "element not found"
+  tell application "System Events"
+    try
+      return ((value of attribute "AXValue" of e) as text)
+    end try
+    try
+      return ((value of e) as text)
+    end try
+  end tell
+  return ""
+end run
+EOF
+    ;;
+  exists)
+    osa "$1" "$2" "$3" <<EOF
+$FINDER
+on run argv
+  if (my _find(item 1 of argv, item 2 of argv, item 3 of argv)) is missing value then
+    return "0"
+  else
+    return "1"
+  end if
+end run
+EOF
+    ;;
+  wait)
+    deadline_sec="${4:-10}"
+    osa "$1" "$2" "$3" "$deadline_sec" <<EOF
+$FINDER
+on run argv
+  set pname to item 1 of argv
+  set wantRole to item 2 of argv
+  set wantTitle to item 3 of argv
+  set maxN to (item 4 of argv) as number
+  set n to 0
+  repeat while n < (maxN * 4)
+    if (my _find(pname, wantRole, wantTitle)) is not missing value then return "ok:appeared"
+    delay 0.25
+    set n to n + 1
+  end repeat
+  error "timeout waiting for " & wantRole & " ~" & wantTitle
+end run
+EOF
+    ;;
+  menu)
+    top="$2"; item="$3"; sub="${4:-}"
+    osa "$1" "$top" "$item" "$sub" <<EOF
+on run argv
+  set pname to item 1 of argv
+  set topName to item 2 of argv
+  set itemName to item 3 of argv
+  set subName to item 4 of argv
+  tell application "System Events" to tell process pname
+    if subName is "" then
+      click menu item itemName of menu 1 of menu bar item topName of menu bar 1
+    else
+      click menu item subName of menu 1 of menu item itemName of menu 1 of menu bar item topName of menu bar 1
+    end if
+  end tell
+  return "ok:menu"
+end run
+EOF
+    ;;
+  dump)
+    # list every actionable element as "role | label" so the agent can discover exact targets
+    osa "$1" <<EOF
+$FINDER
+on _dump(elemList, depth, acc)
+  if depth > 14 then return acc
+  repeat with k in elemList
+    set e to contents of k
+    try
+      set end of acc to (my _label(e))
+    end try
+    set kids to {}
+    tell application "System Events"
+      try
+        set kids to UI elements of e
+      end try
+    end tell
+    if (count of kids) > 0 then set acc to my _dump(kids, depth + 1, acc)
+  end repeat
+  return acc
+end _dump
+on run argv
+  set topKids to {}
+  tell application "System Events" to tell process (item 1 of argv)
+    try
+      set topKids to UI elements of window 1
+    end try
+  end tell
+  if (count of topKids) is 0 then error "no window for " & (item 1 of argv)
+  set r to my _dump(topKids, 0, {})
+  set AppleScript's text item delimiters to (ASCII character 10)
+  return (r as text)
+end run
+EOF
+    ;;
+  ensure-display)
+    # fast path: already active -> return immediately, no launches/sleeps
+    if peekaboo list screens 2>/dev/null | grep -q "^1\."; then echo "ok:display-ready"; exit 0; fi
+    # slow path only when the display is missing
+    if ! /usr/bin/pgrep -x BetterDisplay >/dev/null 2>&1; then /usr/bin/open -g -j -a BetterDisplay >/dev/null 2>&1 || true
+      n=0; while [ $n -lt 25 ] && ! /usr/bin/pgrep -x BetterDisplay >/dev/null 2>&1; do /bin/sleep 0.2; n=$((n+1)); done
+    fi
+    betterdisplaycli get --identifiers 2>/dev/null | grep -q VirtualScreen \
+      || betterdisplaycli create --type=VirtualScreen --virtualScreenName=GhostDisplay >/dev/null 2>&1 || true
+    betterdisplaycli set --type=VirtualScreen --connected=on >/dev/null 2>&1 || true
+    n=0; while [ $n -lt 25 ]; do peekaboo list screens 2>/dev/null | grep -q "^1\." && break; /bin/sleep 0.2; n=$((n+1)); done
+    if peekaboo list screens 2>/dev/null | grep -q "^1\."; then echo "ok:display-ready"; else echo "ERR: virtual display not active" >&2; exit 1; fi ;;
+  stage)
+    # move the app's windows onto the off-screen Ghost virtual display (rendered, invisible to user).
+    # cache the target coord so repeat stages skip the (~0.6s) peekaboo call.
+    CACHE="$HOME/.peekaboo/ghost-stage"; tx=""; ty=""
+    [ -f "$CACHE" ] && read -r tx ty < "$CACHE" 2>/dev/null || true
+    if [ -z "$tx" ]; then
+      "$0" ensure-display >/dev/null 2>&1 || true
+      pos=$(peekaboo list screens 2>/dev/null | awk -F'[ ,]+' '/Position:/{print $3}' | sed -n '2p')
+      case "$pos" in ''|*[!0-9-]*) pos=1470 ;; esac
+      tx=$((pos + 600)); ty=200
+      printf '%s %s\n' "$tx" "$ty" > "$CACHE" 2>/dev/null || true
+    fi
+    /usr/bin/osascript -e "tell application \"System Events\" to tell process \"$1\" to set position of every window to {$tx, $ty}" >/dev/null 2>&1 \
+      && echo "ok:staged $tx,$ty" || { echo "ERR: could not stage $1 (no window?)" >&2; exit 1; } ;;
+  shot)
+    # capture the app's window (works staged or hidden); $2 = output path (default /tmp/ghost-shot.png)
+    p="${2:-/tmp/ghost-shot.png}"
+    peekaboo image --app "$1" --path "$p" >/dev/null 2>&1 && echo "ok:$p" || { echo "ERR: capture failed for $1" >&2; exit 1; } ;;
+  open)
+    # launch the app invisibly (never shown) and keep it hidden.
+    # optional 2nd arg = a file to open hidden (no new-window flash).
+    if [ "${2:-}" != "" ]; then
+      /usr/bin/open -g -j -a "$1" "$2" >/dev/null 2>&1 || true
+    else
+      /usr/bin/open -g -j -a "$1" >/dev/null 2>&1 || true
+    fi
+    n=0; while [ $n -lt 30 ]; do
+      if /usr/bin/osascript -e "tell application \"System Events\" to exists process \"$1\"" 2>/dev/null | grep -q true; then break; fi
+      /bin/sleep 0.1; n=$((n+1))
+    done
+    _hide "$1"; /bin/sleep 0.15; _hide "$1"   # hide immediately + once more to catch a late window draw
+    echo "ok:open-hidden" ;;
+  hide) _hide "$1"; echo "ok:hidden" ;;
+  quit)
+    /usr/bin/osascript -e "tell application \"$1\" to quit saving no" >/dev/null 2>&1 \
+      || /usr/bin/osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1 || true
+    echo "ok:quit" ;;
+  *)
+    echo "ghost-ax: unknown command '$cmd'." >&2
+    echo "  lifecycle: open hide quit          (open = launch invisibly, never shown)" >&2
+    echo "  off-screen: ensure-display stage shot  (render on the invisible virtual display)" >&2
+    echo "  input: type return tab clear set press action reveal focus menu" >&2
+    echo "  read:  read get exists wait dump" >&2
+    exit 2 ;;
+esac
